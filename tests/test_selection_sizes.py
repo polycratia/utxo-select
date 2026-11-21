@@ -4,12 +4,22 @@ The numbers here are written out rather than derived, because the point of the
 weight path is what a per-input size cannot see: the witness discount, the
 marker and flag billed once for the transaction, and the fraction of a byte
 that rounding every input on its own would add.
+
+That last difference is also where branch-and-bound is at its most delicate:
+its search prices each candidate on its own, so a subset can look exact and
+still fall one base unit short of the transaction it would form. The cases at
+the end of this module sit on that boundary and on the tolerance the change
+type fixes around it.
 """
+
+import pytest
 
 from utxo_select import (
     ChangePolicy,
+    FailureReason,
     ScriptType,
     Selection,
+    SelectionFailure,
     SelectionRequest,
     Target,
     Utxo,
@@ -22,6 +32,24 @@ FEE_RATE = 12_000
 
 # version 4 + input count 1 + output count 1 + locktime 4, no witness.
 TX_OVERHEAD_VSIZE = 10
+
+# A cheaper rate, where one virtual byte costs exactly one base unit and the
+# figures below can be read as sizes.
+CHEAP_RATE = 1_000
+
+# One P2WPKH input paying one P2WPKH target, with and without P2WPKH change.
+WITNESS_CHANGELESS_VSIZE = 110
+WITNESS_CHANGE_VSIZE = 141
+
+# 31 vbytes for a P2WPKH change output now plus 68 to spend it later, against
+# the 34 and 148 of the legacy shapes a size hint describes.
+WITNESS_COST_OF_CHANGE = 99
+
+# What the search adds up for an exact match: 41 vbytes of overhead and target
+# before any input, plus 68 for the input itself. One short of the 110 the
+# transaction actually occupies, because the marker and flag are billed once
+# for the whole of it and not to any single part.
+SEARCHED_EXACT_VALUE = 100_000 + 41 + 68
 
 
 def hinted_wallet(value=200_000):
@@ -41,14 +69,28 @@ def typed_wallet(script_type, value=200_000):
 
 
 def request(
-    *, target_type=None, change_type=None, fee_rate=FEE_RATE, value=100_000
+    *,
+    target_type=None,
+    change_type=None,
+    fee_rate=FEE_RATE,
+    value=100_000,
+    dust_threshold=546,
 ):
     return SelectionRequest(
         targets=(Target(value=value, script_type=target_type),),
         fee_rate=fee_rate,
-        dust_threshold=546,
+        dust_threshold=dust_threshold,
         change_policy=ChangePolicy.ALLOW_CHANGE,
         change_script_type=change_type,
+    )
+
+
+def witness_request():
+    return request(
+        target_type=ScriptType.P2WPKH,
+        change_type=ScriptType.P2WPKH,
+        fee_rate=CHEAP_RATE,
+        dust_threshold=0,
     )
 
 
@@ -175,3 +217,46 @@ def test_branch_and_bound_prices_a_changeless_match_by_weight():
     assert result.vsize == 110
     assert result.fee == 1_500
     assert result.fee >= estimate_fee(result.vsize, FEE_RATE)
+
+
+@pytest.mark.parametrize("overshoot", [1, WITNESS_COST_OF_CHANGE])
+def test_the_change_type_fixes_the_overshoot_a_match_may_have(overshoot):
+    result = select_branch_and_bound(
+        typed_wallet(ScriptType.P2WPKH, value=SEARCHED_EXACT_VALUE + overshoot),
+        witness_request(),
+    )
+
+    assert isinstance(result, Selection)
+    assert not result.has_change
+    assert result.vsize == WITNESS_CHANGELESS_VSIZE
+    assert result.fee == SEARCHED_EXACT_VALUE - 100_000 + overshoot
+    assert result.fee >= estimate_fee(result.vsize, CHEAP_RATE)
+
+
+def test_one_unit_past_that_tolerance_returns_witness_change_instead():
+    value = SEARCHED_EXACT_VALUE + WITNESS_COST_OF_CHANGE + 1
+
+    result = select_branch_and_bound(
+        typed_wallet(ScriptType.P2WPKH, value=value), witness_request()
+    )
+
+    assert isinstance(result, Selection)
+    assert result.has_change
+    assert result.vsize == WITNESS_CHANGE_VSIZE
+    assert result.fee == WITNESS_CHANGE_VSIZE
+    assert result.change == value - 100_000 - WITNESS_CHANGE_VSIZE
+
+
+def test_a_match_that_cannot_pay_for_the_marker_and_flag_is_not_one():
+    wallet = typed_wallet(ScriptType.P2WPKH, value=SEARCHED_EXACT_VALUE)
+    asked = witness_request()
+
+    searched = select_branch_and_bound(wallet, asked)
+
+    assert searched == select_largest_first(wallet, asked)
+    assert isinstance(searched, SelectionFailure)
+    assert searched.reason is FailureReason.INSUFFICIENT_AFTER_FEES
+    assert searched.fee == WITNESS_CHANGELESS_VSIZE
+    assert searched.available == SEARCHED_EXACT_VALUE
+    assert searched.required == 100_000 + WITNESS_CHANGELESS_VSIZE
+    assert searched.shortfall == 1
