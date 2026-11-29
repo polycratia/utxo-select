@@ -28,10 +28,16 @@ from utxo_select.sizes import (
     estimate_vsize,
     estimate_weight,
 )
+from utxo_select.waste import (
+    DEFAULT_LONG_TERM_FEE_RATE,
+    select_least_waste,
+    selection_waste,
+)
 
 __all__ = [
     "DEFAULT_CONSOLIDATION_FEE_RATE",
     "DEFAULT_INPUT_SCRIPT_SIZE",
+    "DEFAULT_LONG_TERM_FEE_RATE",
     "DEFAULT_OUTPUT_SCRIPT_SIZE",
     "DEFAULT_POLICY",
     "WITNESS_SCALE_FACTOR",
@@ -51,6 +57,8 @@ __all__ = [
     "estimate_weight",
     "select_branch_and_bound",
     "select_largest_first",
+    "select_least_waste",
+    "selection_waste",
 ]
 
 __version__ = "0.1.0"

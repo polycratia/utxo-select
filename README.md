@@ -5,9 +5,9 @@ explain why a selection failed.
 
 ## Status
 
-Pre-alpha. The models, size estimation, largest-first, branch-and-bound and the
-selection policies are in place; the remaining strategies are not implemented
-yet.
+Pre-alpha. The models, size estimation, largest-first, branch-and-bound, the
+selection policies and the waste metric are in place; the remaining strategies
+are not implemented yet.
 
 ## What a selection decides
 
@@ -249,6 +249,42 @@ without one — it defaults to 100000 nodes and is tunable with `max_tries` —
 the largest-first result is returned instead, so the caller always gets the
 best available answer rather than a failure.
 
+### Which of two answers is cheaper
+
+The fee on a selection is what it pays now, not what it costs. A change output
+is also a future input: the 2_712 above was really 2_712 plus the 1_776 that
+spending the change will take, which is the arithmetic the cost of change is
+made of. The waste metric is that comparison written down for a whole
+selection, measured against a long-term fee rate — the rate a caller expects
+to pay on an ordinary day rather than the one in front of them.
+
+- every input costs what it costs now, less what it would cost at the long-term
+  rate: negative while fees are low, which is the point of spending then;
+- a change output costs its fee now plus the fee of spending it at the
+  long-term rate;
+- a changeless spend costs the remainder it handed to the miner instead.
+
+```python
+from utxo_select import select_least_waste, selection_waste
+
+result = select_least_waste(utxos, request, long_term_fee_rate=10_000)
+
+if isinstance(result, Selection):
+    print(selection_waste(result, request), result.change)
+```
+
+`select_least_waste` runs both strategies and keeps the selection that wastes
+less, the changeless one when they tie. Which one wins is a question about the
+long-term rate rather than about the strategies: when spending a change output
+later is expected to be dear, handing a small remainder to the miner is the
+better trade, and when it is expected to be cheap, returning the change is.
+
+Waste is an ordering between selections paying the same request and nothing on
+its own, so a negative figure means a cheap block was used well rather than
+that money appeared. Branch-and-bound falls back to the baseline, so the two
+either both pay or both fail, and a failure comes back with the baseline's
+explanation.
+
 ### Selection policies
 
 Two selections can pay the same targets at the same fee rate and still differ
@@ -283,7 +319,7 @@ back are not forgotten — if the wallet would have paid with them, the failure
 comes back as `insufficient_confirmations` carrying `withheld_value`, which is
 answered by waiting rather than by funding.
 
-Both strategies take `policy=`, and `DEFAULT_POLICY` — spend anything, largest
+Every strategy takes `policy=`, and `DEFAULT_POLICY` — spend anything, largest
 first — is what a caller gets without asking for one.
 
 ### When a selection fails
