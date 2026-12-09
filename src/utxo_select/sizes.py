@@ -19,8 +19,10 @@ legacy shape of that size: no witness data, so all of it scaled. The two meet
 in :func:`estimate_shaped_weight`, which is what lets one transaction mix them
 and still be rounded once.
 
-The input and output counts are assumed to fit in a single-byte varint, which
-holds up to 252 of each.
+The overhead carries two counts, how many inputs and how many outputs, and each
+is a varint sized from the count it holds: one byte up to 252, three up to
+65535, five beyond. A consolidation that spends more than 252 outputs is billed
+for the longer count rather than for the single byte it has outgrown.
 """
 
 from __future__ import annotations
@@ -49,8 +51,14 @@ WITNESS_SCALE_FACTOR = 4
 # A fee rate is quoted per this many virtual bytes, as on SelectionRequest.
 _FEE_RATE_SCALE = 1000
 
-# version 4 + input count 1 + output count 1 + locktime 4, none of it witness.
-_OVERHEAD_WEIGHT = 40
+# version 4 + locktime 4, none of it witness; the two count varints are sized
+# from the counts and added to this.
+_BASE_OVERHEAD_WEIGHT = 8 * WITNESS_SCALE_FACTOR
+
+# The largest count a one-byte varint holds, and the largest a three-byte one
+# reaches; anything above that takes five.
+_ONE_BYTE_COUNT_MAX = 252
+_THREE_BYTE_COUNT_MAX = 65_535
 
 # Marker and flag, carried once by a transaction with any witness input.
 _MARKER_WEIGHT = 2
@@ -63,6 +71,15 @@ INPUT_OVERHEAD_VSIZE = 41
 
 # amount 8 + a one-byte varint for the locking script.
 OUTPUT_OVERHEAD_VSIZE = 9
+
+
+def _count_varint_size(count: int) -> int:
+    """Bytes the varint for this many inputs or outputs occupies."""
+    if count <= _ONE_BYTE_COUNT_MAX:
+        return 1
+    if count <= _THREE_BYTE_COUNT_MAX:
+        return 3
+    return 5
 
 
 class ScriptType(Enum):
@@ -175,22 +192,31 @@ def estimate_shaped_weight(
     witness data of its own, and still pays for the empty witness stack that a
     transaction with any witness input gives it.
 
+    The overhead is counted with the two count varints sized from how many
+    inputs and outputs there turn out to be, so the estimate stays an upper
+    bound past 252 of either.
+
     Both sequences may be empty, so a partially built transaction can be
     measured while its inputs are still being chosen; the fixed overhead is
     always counted.
     """
-    weight = _OVERHEAD_WEIGHT
+    spent = tuple(inputs)
+    created = tuple(outputs)
+
+    weight = _BASE_OVERHEAD_WEIGHT + WITNESS_SCALE_FACTOR * (
+        _count_varint_size(len(spent)) + _count_varint_size(len(created))
+    )
     witness = False
     legacy = 0
 
-    for script_type, script_size in inputs:
+    for script_type, script_size in spent:
         weight += input_weight(script_type, script_size)
         if script_type is not None and script_type.is_segwit:
             witness = True
         else:
             legacy += 1
 
-    for script_type, script_size in outputs:
+    for script_type, script_size in created:
         weight += output_weight(script_type, script_size)
 
     if witness:

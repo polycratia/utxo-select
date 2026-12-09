@@ -51,6 +51,12 @@ WITNESS_COST_OF_CHANGE = 99
 # for the whole of it and not to any single part.
 SEARCHED_EXACT_VALUE = 100_000 + 41 + 68
 
+# 253 legacy inputs and one legacy target: 12 vbytes of overhead, two more than
+# usual because the input count no longer fits in a single byte, plus 148 for
+# every input and 34 for the target.
+CONSOLIDATION_INPUTS = 253
+CONSOLIDATION_VSIZE = 12 + CONSOLIDATION_INPUTS * 148 + 34
+
 
 def hinted_wallet(value=200_000):
     return [Utxo(txid="a" * 64, vout=0, value=value, confirmations=6)]
@@ -204,6 +210,26 @@ def test_a_hinted_input_and_a_typed_target_share_one_transaction():
     assert isinstance(result, Selection)
     assert result.vsize == 223
     assert result.fee == 223
+
+
+def test_a_consolidation_past_252_inputs_pays_for_the_longer_count():
+    wallet = [
+        Utxo(txid=f"{index:064x}", vout=0, value=1_000, confirmations=6)
+        for index in range(CONSOLIDATION_INPUTS)
+    ]
+    asked = request(
+        fee_rate=CHEAP_RATE,
+        value=CONSOLIDATION_INPUTS * 1_000 - CONSOLIDATION_VSIZE,
+        dust_threshold=0,
+    )
+
+    result = select_largest_first(wallet, asked)
+
+    assert isinstance(result, Selection)
+    assert len(result.inputs) == CONSOLIDATION_INPUTS
+    assert not result.has_change
+    assert result.vsize == CONSOLIDATION_VSIZE
+    assert result.fee == CONSOLIDATION_VSIZE
 
 
 def test_branch_and_bound_prices_a_changeless_match_by_weight():

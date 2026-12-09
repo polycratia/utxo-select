@@ -5,8 +5,9 @@ paying for fewer virtual bytes than it occupies bids under the rate it meant to
 and can sit in the mempool for a day. The figures here are written out rather
 than derived from the code that produces them, and every rounding boundary is
 checked from both sides - a weight that is not a whole number of virtual bytes,
-a fee that is not a whole number of base units, and the marker and flag that
-only a transaction with a witness input carries.
+a fee that is not a whole number of base units, the marker and flag that only a
+transaction with a witness input carries, and the 253rd input, where the count
+in the overhead stops fitting in a single byte.
 """
 
 import pytest
@@ -21,6 +22,7 @@ from utxo_select import (
 from utxo_select.sizes import (
     INPUT_OVERHEAD_VSIZE,
     OUTPUT_OVERHEAD_VSIZE,
+    _count_varint_size,
     estimate_shaped_weight,
     input_weight,
     output_weight,
@@ -200,6 +202,44 @@ def test_an_input_priced_on_its_own_never_understates_the_whole():
         + ScriptType.P2PKH.output_vsize
     )
     assert estimate_vsize([ScriptType.P2PKH], [ScriptType.P2PKH]) == legacy_apart
+
+
+@pytest.mark.parametrize(
+    "count, size",
+    [(0, 1), (1, 1), (252, 1), (253, 3), (65_535, 3), (65_536, 5)],
+)
+def test_a_count_varint_grows_with_what_it_counts(count, size):
+    assert _count_varint_size(count) == size
+
+
+@pytest.mark.parametrize("count", [0, 1, 2, 252])
+def test_a_count_up_to_252_is_billed_as_a_single_byte(count):
+    priced = (
+        TX_OVERHEAD_WEIGHT
+        + count * ScriptType.P2PKH.input_weight
+        + ScriptType.P2PKH.output_weight
+    )
+
+    assert (
+        estimate_weight([ScriptType.P2PKH] * count, [ScriptType.P2PKH])
+        == priced
+    )
+
+
+def test_the_253rd_input_costs_one_input_and_two_vbytes_more():
+    created = [ScriptType.P2PKH]
+    at_the_limit = estimate_vsize([ScriptType.P2PKH] * 252, created)
+    past_it = estimate_vsize([ScriptType.P2PKH] * 253, created)
+
+    assert past_it - at_the_limit == ScriptType.P2PKH.input_vsize + 2
+
+
+def test_the_253rd_output_costs_two_vbytes_more_as_well():
+    spent = [ScriptType.P2PKH]
+    at_the_limit = estimate_vsize(spent, [ScriptType.P2PKH] * 252)
+    past_it = estimate_vsize(spent, [ScriptType.P2PKH] * 253)
+
+    assert past_it - at_the_limit == ScriptType.P2PKH.output_vsize + 2
 
 
 def test_the_parts_may_arrive_as_iterators():
