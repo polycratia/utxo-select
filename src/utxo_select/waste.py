@@ -6,13 +6,14 @@ will not have to be spent later at whatever rate holds then. Two selections
 paying the same targets at the same rate can differ in both, and the receipt
 does not say which one leaves the wallet better off.
 
-The waste metric puts a number on that difference, measured against a long-term
-fee rate: the rate a caller expects to pay on an ordinary day rather than the
-one in front of them. Every input is charged what it costs now less what it
-would have cost at the long-term rate, so spending while fees are low is worth
-something and spending while they are high costs something. A selection that
-returns change adds the change output's fee now and the fee of spending it
-later; a changeless one adds the remainder it handed to the miner instead.
+The waste score puts a number on that difference, measured against the policy's
+:attr:`~utxo_select.policy.SelectionPolicy.long_term_fee_rate`: the rate a
+caller expects to pay on an ordinary day rather than the one in front of them.
+Every input is charged what it costs now less what it would have cost at the
+long-term rate, so spending while fees are low is worth something and spending
+while they are high costs something. A selection that returns change adds the
+change output's fee now and the fee of spending it later; a changeless one adds
+the remainder it handed to the miner instead.
 
 Waste can come out negative, and that is not an error: it is a selection that
 used a cheap block to move outputs which would have cost more to move later.
@@ -47,48 +48,43 @@ from utxo_select.sizes import (
 )
 
 __all__ = [
-    "DEFAULT_LONG_TERM_FEE_RATE",
     "select_least_waste",
-    "selection_waste",
+    "waste",
 ]
 
-# Ten base units per virtual byte, quoted per 1000 as fee rates are: an
-# ordinary day on a chain whose rates swing by an order of magnitude.
-DEFAULT_LONG_TERM_FEE_RATE = 10_000
 
-
-def selection_waste(
+def waste(
     selection: Selection,
     request: SelectionRequest,
+    policy: SelectionPolicy = DEFAULT_POLICY,
     *,
-    long_term_fee_rate: int = DEFAULT_LONG_TERM_FEE_RATE,
     change_spend_script_size: int = DEFAULT_INPUT_SCRIPT_SIZE,
 ) -> int:
     """What this selection costs beyond the size it pays for.
 
-    Three terms are added up. Every input is billed the difference between its
-    fee at the request's rate and its fee at ``long_term_fee_rate``, which is
-    negative while fees are low. A selection that returns change is billed the
-    change output's fee at the request's rate, because creating it is what the
-    transaction pays for now, plus the fee of spending it at the long-term
-    rate, because that is when it will be spent; the future input is priced by
-    ``change_script_type`` when the request names one and by
-    ``change_spend_script_size`` when it does not. A selection without change
-    is billed the remainder it gave to the fee instead - what it paid above
-    what its own size required.
+    Three terms are added up, against the policy's ``long_term_fee_rate``.
+    Every input is billed the difference between its fee at the request's rate
+    and its fee at the long-term rate, which is negative while fees are low. A
+    selection that returns change is billed the change output's fee at the
+    request's rate, because creating it is what the transaction pays for now,
+    plus the fee of spending it at the long-term rate, because that is when it
+    will be spent; the future input is priced by ``change_script_type`` when
+    the request names one and by ``change_spend_script_size`` when it does not.
+    A selection without change is billed the remainder it gave to the fee
+    instead - what it paid above what its own size required.
 
     The result compares selections paying the same request and means nothing on
     its own. It may be negative.
     """
-    _check_int(long_term_fee_rate, "long_term_fee_rate", minimum=0)
     _check_int(change_spend_script_size, "change_spend_script_size", minimum=1)
+    long_term_fee_rate = policy.long_term_fee_rate
 
-    waste = 0
+    total = 0
     for utxo in selection.inputs:
         vsize = weight_to_vsize(
             input_weight(utxo.script_type, utxo.script_size)
         )
-        waste += estimate_fee(vsize, request.fee_rate) - estimate_fee(
+        total += estimate_fee(vsize, request.fee_rate) - estimate_fee(
             vsize, long_term_fee_rate
         )
 
@@ -101,14 +97,14 @@ def selection_waste(
         change_spend_vsize = weight_to_vsize(
             input_weight(request.change_script_type, change_spend_script_size)
         )
-        waste += estimate_fee(change_vsize, request.fee_rate)
-        waste += estimate_fee(change_spend_vsize, long_term_fee_rate)
+        total += estimate_fee(change_vsize, request.fee_rate)
+        total += estimate_fee(change_spend_vsize, long_term_fee_rate)
     else:
-        waste += selection.fee - estimate_fee(
+        total += selection.fee - estimate_fee(
             selection.vsize, request.fee_rate
         )
 
-    return waste
+    return total
 
 
 def select_least_waste(
@@ -117,7 +113,6 @@ def select_least_waste(
     *,
     policy: SelectionPolicy = DEFAULT_POLICY,
     max_tries: int = _DEFAULT_MAX_TRIES,
-    long_term_fee_rate: int = DEFAULT_LONG_TERM_FEE_RATE,
     change_spend_script_size: int = DEFAULT_INPUT_SCRIPT_SIZE,
 ) -> Selection | SelectionFailure:
     """Return whichever of the two strategies wastes less.
@@ -127,17 +122,15 @@ def select_least_waste(
     returned. A tie goes to the changeless spend: the two cost the same then,
     and one of them leaves nothing behind to spend again.
 
-    Which one wins is a question about the long-term rate rather than about the
-    strategies. When spending a change output later is expected to be dear,
-    handing a small remainder to the miner is the better trade; when it is
-    expected to be cheap, returning the change is.
+    Which one wins is a question about the policy's long-term rate rather than
+    about the strategies. When spending a change output later is expected to be
+    dear, handing a small remainder to the miner is the better trade; when it
+    is expected to be cheap, returning the change is.
 
     Branch-and-bound falls back to the baseline when it finds no changeless
     match, so the two either both pay or both fail. When they fail, the
     baseline's explanation is what comes back.
     """
-    _check_int(long_term_fee_rate, "long_term_fee_rate", minimum=0)
-
     candidates = tuple(utxos)
     searched = select_branch_and_bound(
         candidates,
@@ -157,12 +150,15 @@ def select_least_waste(
         return baseline
 
     def cost(selection: Selection) -> tuple[int, bool, int]:
-        waste = selection_waste(
-            selection,
-            request,
-            long_term_fee_rate=long_term_fee_rate,
-            change_spend_script_size=change_spend_script_size,
+        return (
+            waste(
+                selection,
+                request,
+                policy,
+                change_spend_script_size=change_spend_script_size,
+            ),
+            selection.has_change,
+            len(selection.inputs),
         )
-        return (waste, selection.has_change, len(selection.inputs))
 
     return min(selections, key=cost)

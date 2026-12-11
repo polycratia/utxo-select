@@ -6,7 +6,7 @@ explain why a selection failed.
 ## Status
 
 Pre-alpha. The models, size estimation, largest-first, branch-and-bound, the
-selection policies and the waste metric are in place; the remaining strategies
+selection policies and the waste score are in place; the remaining strategies
 are not implemented yet.
 
 ## What a selection decides
@@ -100,31 +100,41 @@ request = SelectionRequest(
 )
 ```
 
-One wallet, one bill of 100_000, one fee rate — and three different answers:
+One wallet, one bill of 100_000, one fee rate — and three different answers.
+The last column is the waste score, measured against the default long-term rate
+of 10_000 per 1000 vbytes: 10 base units per vbyte, against the 12 this request
+pays.
 
-| Selection | Inputs | `vsize` | `fee` | `change` |
-| --- | --- | --- | --- | --- |
-| `select_largest_first` | 200_000 | 226 | 2_712 | 97_288 |
-| `select_branch_and_bound` | 102_400 | 192 | 2_400 | none |
-| `select_largest_first`, `MORE_INPUTS` | 12_000 + 45_000 + 102_400 | 522 | 6_264 | 53_136 |
+| Selection | Inputs | `vsize` | `fee` | `change` | `waste` |
+| --- | --- | --- | --- | --- | --- |
+| `select_largest_first` | 200_000 | 226 | 2_712 | 97_288 | 2_184 |
+| `select_branch_and_bound` | 102_400 | 192 | 2_400 | none | 392 |
+| `select_largest_first`, `MORE_INPUTS` | 12_000 + 45_000 + 102_400 | 522 | 6_264 | 53_136 | 2_776 |
 
 Largest-first spends the one big output and hands almost all of it back as
 change. It is predictable and it is never the whole story: the cost is not the
 2_712 on the receipt but 2_712 plus the 1_776 that the new change output will
 cost to spend, 4_488 in all, and the wallet still holds every small output it
-held before.
+held before. Its waste of 2_184 is that second thought written down — 408 for
+the change output now, 1_480 to spend it at the long-term rate, and 296 for an
+input moved at 12 when 10 was what the wallet expected to pay.
 
 Branch-and-bound finds that one candidate covers the bill within the cost of
 change on its own. The 96 base units it overshoots by go to the miner, no
-change output is created, and nothing has to be spent again later: 2_400 total.
-Matches like that are the exception rather than the rule, which is why the
-search falls back to the largest-first answer instead of failing.
+change output is created, and nothing has to be spent again later: 2_400 total,
+and a waste of 392, those 96 and the same 296 for the input. Matches like that
+are the exception rather than the rule, which is why the search falls back to
+the largest-first answer instead of failing.
 
 The consolidating policy pays 6_264 — more than twice the baseline — to sweep
-three outputs into one spend. At this rate that is a poor trade. At 2 base
-units per vbyte the same sweep costs 1_044 and buys a wallet that is cheap to
-spend from when rates rise again, which is the bet `CONSOLIDATE_WHEN_CHEAP`
-makes for a caller who does not want to time it by hand.
+three outputs into one spend, and wastes 2_776, the worst of the three: the
+change output costs what it costs either way, and every extra input is moved at
+12 when 10 was expected. Below the long-term rate that term changes sign. At 2
+base units per vbyte the same policy sweeps four outputs — the 900 is ordinary
+money again at that rate — for 1_340 in fees and a waste of -3_188, against 364
+for the baseline, which is the bet `CONSOLIDATE_WHEN_CHEAP` makes for a caller
+who does not want to time it by hand. At exactly the long-term rate the two
+tie: consolidation wins below it and nowhere else.
 
 ### Dust, and which threshold is meant
 
@@ -254,9 +264,10 @@ best available answer rather than a failure.
 The fee on a selection is what it pays now, not what it costs. A change output
 is also a future input: the 2_712 above was really 2_712 plus the 1_776 that
 spending the change will take, which is the arithmetic the cost of change is
-made of. The waste metric is that comparison written down for a whole
-selection, measured against a long-term fee rate — the rate a caller expects
-to pay on an ordinary day rather than the one in front of them.
+made of. The waste score is that comparison written down for a whole selection,
+measured against `SelectionPolicy.long_term_fee_rate` — the rate a caller
+expects to pay on an ordinary day rather than the one in front of them, quoted
+per 1000 virtual bytes like any other.
 
 - every input costs what it costs now, less what it would cost at the long-term
   rate: negative while fees are low, which is the point of spending then;
@@ -265,12 +276,14 @@ to pay on an ordinary day rather than the one in front of them.
 - a changeless spend costs the remainder it handed to the miner instead.
 
 ```python
-from utxo_select import select_least_waste, selection_waste
+from utxo_select import SelectionPolicy, select_least_waste, waste
 
-result = select_least_waste(utxos, request, long_term_fee_rate=10_000)
+policy = SelectionPolicy(long_term_fee_rate=10_000)
+
+result = select_least_waste(utxos, request, policy=policy)
 
 if isinstance(result, Selection):
-    print(selection_waste(result, request), result.change)
+    print(waste(result, request, policy), result.change)
 ```
 
 `select_least_waste` runs both strategies and keeps the selection that wastes
@@ -302,6 +315,7 @@ policy = SelectionPolicy(
     min_confirmations=6,
     input_preference=InputPreference.CONSOLIDATE_WHEN_CHEAP,
     consolidation_fee_rate=2_000,  # per 1000 virtual bytes
+    long_term_fee_rate=10_000,  # per 1000 virtual bytes
 )
 
 result = select_largest_first(utxos, request, policy=policy)
@@ -318,6 +332,10 @@ spent; the default of zero accepts anything, mempool included. Outputs held
 back are not forgotten — if the wallet would have paid with them, the failure
 comes back as `insufficient_confirmations` carrying `withheld_value`, which is
 answered by waiting rather than by funding.
+
+`long_term_fee_rate` is read by no strategy at all: it is what the waste score
+above measures a finished selection against, and it rides on the policy because
+it is a standing preference of the same kind as the other two.
 
 Every strategy takes `policy=`, and `DEFAULT_POLICY` — spend anything, largest
 first — is what a caller gets without asking for one.

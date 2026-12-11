@@ -10,6 +10,7 @@ from utxo_select.models import (
 )
 from utxo_select.policy import (
     DEFAULT_CONSOLIDATION_FEE_RATE,
+    DEFAULT_LONG_TERM_FEE_RATE,
     DEFAULT_POLICY,
     InputPreference,
     SelectionPolicy,
@@ -28,11 +29,7 @@ from utxo_select.sizes import (
     estimate_vsize,
     estimate_weight,
 )
-from utxo_select.waste import (
-    DEFAULT_LONG_TERM_FEE_RATE,
-    select_least_waste,
-    selection_waste,
-)
+from utxo_select.waste import select_least_waste, waste
 
 __all__ = [
     "DEFAULT_CONSOLIDATION_FEE_RATE",
@@ -58,7 +55,7 @@ __all__ = [
     "select_branch_and_bound",
     "select_largest_first",
     "select_least_waste",
-    "selection_waste",
+    "waste",
 ]
 
 __version__ = "0.1.0"
