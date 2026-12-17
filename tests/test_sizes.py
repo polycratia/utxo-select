@@ -8,6 +8,13 @@ checked from both sides - a weight that is not a whole number of virtual bytes,
 a fee that is not a whole number of base units, the marker and flag that only a
 transaction with a witness input carries, and the 253rd input, where the count
 in the overhead stops fitting in a single byte.
+
+One group below is pinned to the shapes a wallet reads off a block explorer
+rather than to anything in this package: the sizes a 1-in-1-out spend of each
+script type occupies, the 1-in-2-out payment with change, and a spend mixing a
+legacy input with a witness one. An estimate may sit one virtual byte above a
+published figure, because a signature is counted at its maximum length and the
+whole is rounded up, and it may never sit below it.
 """
 
 import pytest
@@ -59,6 +66,32 @@ OUTPUT_VSIZES = {
     ScriptType.P2TR: 43,
 }
 
+# A legacy input and a witness one paying two witness outputs: 261 bytes of
+# non-witness data, 2 for the marker and flag, 1 for the empty witness stack
+# the legacy input carries beside them, and 108 for the witness one - 1155
+# weight units, and 289 virtual bytes once.
+MIXED_PUBLISHED_VSIZE = 289
+
+# (inputs, outputs, virtual size) of shapes as they are published, each the
+# weight of the shape divided by four and rounded up.
+PUBLISHED_SHAPES = (
+    ("1-in 1-out p2pkh", [ScriptType.P2PKH], [ScriptType.P2PKH], 192),
+    ("1-in 1-out p2wpkh", [ScriptType.P2WPKH], [ScriptType.P2WPKH], 110),
+    ("1-in 1-out p2tr key path", [ScriptType.P2TR], [ScriptType.P2TR], 111),
+    (
+        "1-in 2-out p2wpkh",
+        [ScriptType.P2WPKH],
+        [ScriptType.P2WPKH, ScriptType.P2WPKH],
+        141,
+    ),
+    (
+        "legacy and witness in one spend",
+        [ScriptType.P2PKH, ScriptType.P2WPKH],
+        [ScriptType.P2WPKH, ScriptType.P2WPKH],
+        MIXED_PUBLISHED_VSIZE,
+    ),
+)
+
 
 def test_a_transaction_with_nothing_in_it_costs_its_overhead():
     assert estimate_weight([], []) == TX_OVERHEAD_WEIGHT
@@ -92,6 +125,50 @@ def test_a_weight_becomes_a_virtual_size_rounded_up(weight, vsize):
     assert weight_to_vsize(weight) == vsize
     assert vsize * WITNESS_SCALE_FACTOR >= weight
     assert (vsize - 1) * WITNESS_SCALE_FACTOR < weight or weight == 0
+
+
+@pytest.mark.parametrize(
+    "inputs, outputs, published",
+    [shape[1:] for shape in PUBLISHED_SHAPES],
+    ids=[shape[0] for shape in PUBLISHED_SHAPES],
+)
+def test_an_estimate_sits_on_the_published_shape_or_one_byte_above_it(
+    inputs, outputs, published
+):
+    vsize = estimate_vsize(inputs, outputs)
+
+    assert vsize >= published
+    assert vsize <= published + 1
+
+
+@pytest.mark.parametrize("outputs, published", [(1, 192), (2, 226)])
+def test_the_hint_model_pins_the_same_legacy_shapes(outputs, published):
+    hinted = weight_to_vsize(
+        estimate_shaped_weight([(None, 107)], [(None, 25)] * outputs)
+    )
+    typed = estimate_vsize([ScriptType.P2PKH], [ScriptType.P2PKH] * outputs)
+
+    assert hinted == typed == published
+
+
+def test_the_mixed_published_shape_pays_for_the_marker_and_flag_once():
+    priced_apart = (
+        TX_OVERHEAD_WEIGHT
+        + ScriptType.P2PKH.input_weight
+        + ScriptType.P2WPKH.input_weight
+        + 2 * ScriptType.P2WPKH.output_weight
+    )
+    weight = estimate_weight(
+        [ScriptType.P2PKH, ScriptType.P2WPKH],
+        [ScriptType.P2WPKH, ScriptType.P2WPKH],
+    )
+
+    assert priced_apart == 1152
+    assert weight == 1155
+    assert weight - priced_apart == (
+        MARKER_AND_FLAG_WEIGHT + EMPTY_WITNESS_WEIGHT
+    )
+    assert weight_to_vsize(weight) == MIXED_PUBLISHED_VSIZE
 
 
 def test_the_witness_discount_reaches_the_virtual_size():
